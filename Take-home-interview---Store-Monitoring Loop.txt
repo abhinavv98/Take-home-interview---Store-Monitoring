@@ -1,0 +1,337 @@
+# Build a complete, runnable FastAPI project, plus generate a sample report
+import os, zipfile, uuid, json, textwrap, shutil, pandas as pd
+from datetime import datetime, timedelta, timezone
+
+project_root = "/mnt/data/Abhinav_2025-08-19"
+os.makedirs(project_root, exist_ok=True)
+
+# 1) Unzip provided dataset next to the repo (for local testing/demo)
+zip_path = "/mnt/data/store-monitoring-data.zip"
+data_dir = os.path.join(project_root, "data")
+os.makedirs(data_dir, exist_ok=True)
+with zipfile.ZipFile(zip_path, "r") as z:
+    z.extractall(data_dir)
+
+# 2) Create project structure
+dirs = [
+    "app",
+    "app/api",
+    "app/core",
+    "app/db",
+    "app/services",
+    "app/models",
+    "app/utils",
+    "reports",
+    "scripts"
+]
+for d in dirs:
+    os.makedirs(os.path.join(project_root, d), exist_ok=True)
+
+# 3) Write requirements.txt
+requirements = """
+fastapi==0.112.2
+uvicorn==0.30.6
+pydantic==2.8.2
+SQLAlchemy==2.0.32
+pytz==2024.1
+pandas==2.2.2
+python-multipart==0.0.9
+"""
+open(os.path.join(project_root, "requirements.txt"), "w").write(requirements.strip()+"\n")
+
+# 4) Database setup - SQLite for simplicity
+database_py = """
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, declarative_base
+
+SQLALCHEMY_DATABASE_URL = "sqlite:///./store_monitoring.db"
+
+engine = create_engine(
+    SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}
+)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+"""
+open(os.path.join(project_root, "app/db/database.py"), "w").write(database_py.strip()+"\n")
+
+# 5) Models
+models_py = """
+from sqlalchemy import Column, Integer, String, DateTime, Enum, ForeignKey, Text
+from sqlalchemy.orm import relationship
+from sqlalchemy.types import Float
+from app.db.database import Base
+import enum
+
+class PollStatus(str, enum.Enum):
+    active = "active"
+    inactive = "inactive"
+
+class StoreStatus(Base):
+    __tablename__ = "store_status"
+    id = Column(Integer, primary_key=True, index=True)
+    store_id = Column(String, index=True, nullable=False)
+    timestamp_utc = Column(DateTime, index=True, nullable=False)
+    status = Column(Enum(PollStatus), nullable=False)
+
+class BusinessHours(Base):
+    __tablename__ = "business_hours"
+    id = Column(Integer, primary_key=True, index=True)
+    store_id = Column(String, index=True, nullable=False)
+    day_of_week = Column(Integer, nullable=False)  # 0=Monday ... 6=Sunday
+    start_time_local = Column(String, nullable=False)  # 'HH:MM:SS'
+    end_time_local = Column(String, nullable=False)    # 'HH:MM:SS'
+
+class StoreTimezone(Base):
+    __tablename__ = "store_timezones"
+    id = Column(Integer, primary_key=True, index=True)
+    store_id = Column(String, index=True, nullable=False, unique=True)
+    timezone_str = Column(String, nullable=False)
+
+class ReportJob(Base):
+    __tablename__ = "report_jobs"
+    id = Column(Integer, primary_key=True, index=True)
+    report_id = Column(String, unique=True, index=True, nullable=False)
+    status = Column(String, nullable=False, default="Running")  # Running|Complete|Failed
+    csv_path = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False)
+    finished_at = Column(DateTime, nullable=True)
+    error = Column(Text, nullable=True)
+"""
+open(os.path.join(project_root, "app/models/models.py"), "w").write(models_py.strip()+"\n")
+
+# 6) Utils for time and interval handling
+utils_time_py = """
+from datetime import datetime, timedelta, time
+from typing import List, Tuple
+import pytz
+
+def parse_hms(s: str) -> time:
+    # Accept 'HH:MM:SS' or 'HH:MM'
+    parts = [int(p) for p in s.split(':')]
+    if len(parts) == 2:
+        return time(parts[0], parts[1], 0)
+    return time(parts[0], parts[1], parts[2])
+
+def local_business_intervals_utc(tzname: str, start_utc: datetime, end_utc: datetime, bh_rows: List[Tuple[int,str,str]]) -> List[Tuple[datetime, datetime]]:
+    \"\"\"
+    Build list of UTC intervals representing business hours within [start_utc, end_utc).
+    bh_rows: list of (day_of_week, start_time_local, end_time_local)
+    Defaults (handled by caller) can pass 24/7.
+    Handles overnight windows where end < start.
+    \"\"\"
+    tz = pytz.timezone(tzname)
+    intervals = []
+    # iterate each day from start to end in store's local time
+    # Convert start_utc to local date, iterate days, convert local interval to UTC
+    cur = start_utc
+    while cur < end_utc:
+        local_dt = cur.astimezone(tz)
+        local_date = local_dt.date()
+        # compute midnight local for this date
+        local_midnight = tz.localize(datetime.combine(local_date, time(0,0)))
+        day_index = local_midnight.weekday()  # 0=Mon
+        # find business windows for this weekday
+        windows = [(d, s, e) for (d, s, e) in bh_rows if d == day_index]
+        if not windows:
+            cur = (local_midnight + timedelta(days=1)).astimezone(pytz.UTC)
+            continue
+        for _, s, e in windows:
+            st = parse_hms(s); en = parse_hms(e)
+            # standard same-day
+            start_local_dt = tz.localize(datetime.combine(local_date, st))
+            end_local_dt = tz.localize(datetime.combine(local_date, en))
+            if en <= st:
+                # overnight, ends next day
+                end_local_dt = end_local_dt + timedelta(days=1)
+            # Convert to UTC and clip to [start_utc, end_utc)
+            a = start_local_dt.astimezone(pytz.UTC)
+            b = end_local_dt.astimezone(pytz.UTC)
+            a_clipped = max(a, start_utc)
+            b_clipped = min(b, end_utc)
+            if a_clipped < b_clipped:
+                intervals.append((a_clipped, b_clipped))
+        # Next day in UTC
+        cur = (local_midnight + timedelta(days=1)).astimezone(pytz.UTC)
+    # merge overlapping intervals
+    intervals.sort()
+    merged = []
+    for interval in intervals:
+        if not merged or interval[0] > merged[-1][1]:
+            merged.append(list(interval))
+        else:
+            merged[-1][1] = max(merged[-1][1], interval[1])
+    return [(a,b) for a,b in merged]
+
+def overlap(a1, a2, b1, b2):
+    x1 = max(a1, b1); x2 = min(a2, b2)
+    return max((x2 - x1).total_seconds(), 0.0)
+"""
+open(os.path.join(project_root, "app/utils/time_utils.py"), "w").write(utils_time_py.strip()+"\n")
+
+# 7) Service to compute report
+services_compute_py = """
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Tuple
+from sqlalchemy.orm import Session
+from sqlalchemy import select
+import pandas as pd
+from app.models.models import StoreStatus, BusinessHours, StoreTimezone
+from app.utils.time_utils import local_business_intervals_utc, overlap
+import pytz
+
+def get_now_from_data(db: Session) -> datetime:
+    row = db.execute(select(StoreStatus.timestamp_utc).order_by(StoreStatus.timestamp_utc.desc()).limit(1)).first()
+    if row is None:
+        return datetime.now(timezone.utc)
+    return row[0].replace(tzinfo=timezone.utc)
+
+def get_business_rows(db: Session, store_id: str) -> List[Tuple[int,str,str]]:
+    rows = db.execute(
+        select(BusinessHours.day_of_week, BusinessHours.start_time_local, BusinessHours.end_time_local)
+        .where(BusinessHours.store_id == store_id)
+    ).all()
+    if not rows:
+        # 24x7 default: single window per day
+        return [(d, "00:00:00", "24:00:00") for d in range(7)]
+    # normalize "24:00:00" not allowed in parser; handled in intervals by end <= start overnight logic; so convert "24:00:00" to "00:00:00" next day implied by logic
+    norm = []
+    for d,s,e in rows:
+        if e == "24:00:00":
+            e = "00:00:00"
+        norm.append((d,s,e))
+    return norm
+
+def get_tz(db: Session, store_id: str) -> str:
+    row = db.execute(select(StoreTimezone.timezone_str).where(StoreTimezone.store_id == store_id)).first()
+    if row is None:
+        return "America/Chicago"
+    return row[0]
+
+def fetch_status_points(db: Session, store_id: str, start: datetime, end: datetime):
+    rows = db.execute(
+        select(StoreStatus.timestamp_utc, StoreStatus.status)
+        .where(StoreStatus.store_id == store_id)
+        .where(StoreStatus.timestamp_utc >= start - timedelta(days=8))  # look back a bit for prev obs
+        .where(StoreStatus.timestamp_utc <= end)
+        .order_by(StoreStatus.timestamp_utc.asc())
+    ).all()
+    return [(ts.replace(tzinfo=timezone.utc), st) for ts, st in rows]
+
+def integrate_status_over_interval(points: List[Tuple[datetime, str]], a: datetime, b: datetime) -> Tuple[float, float]:
+    \"\"\"Return (uptime_seconds, downtime_seconds) within [a,b). Interpolate as piecewise-constant:
+    - status stays as last observed until a new observation changes it
+    - for the start boundary, if no observation at or before 'a', use the first observation after 'a' (assume state held back)
+    - if no observations at all, assume inactive.
+    \"\"\"
+    # Include synthetic boundaries
+    # find last at or before a
+    last_state = None
+    for ts, st in reversed([p for p in points if p[0] <= a]):
+        last_state = st
+        break
+    if last_state is None:
+        if points:
+            last_state = points[0][1]
+        else:
+            last_state = "inactive"
+    # Build segments
+    timeline = [t for t,_ in points if a < t < b]
+    timeline = [a] + timeline + [b]
+    uptime = 0.0; downtime = 0.0
+    for i in range(len(timeline)-1):
+        t1 = timeline[i]; t2 = timeline[i+1]
+        dur = (t2 - t1).total_seconds()
+        if last_state == "active":
+            uptime += dur
+        else:
+            downtime += dur
+        # advance state if there is an observation exactly at t2
+        for ts, st in [p for p in points if p[0] == t2]:
+            last_state = st
+    return uptime, downtime
+
+def compute_for_window(db: Session, store_id: str, start: datetime, end: datetime) -> Tuple[float,float]:
+    tz = get_tz(db, store_id)
+    bh = get_business_rows(db, store_id)
+    business_intervals = local_business_intervals_utc(tz, start, end, bh)
+    if not business_intervals:
+        return 0.0, 0.0
+    points = fetch_status_points(db, store_id, start, end)
+    up = 0.0; down = 0.0
+    for a,b in business_intervals:
+        u,d = integrate_status_over_interval(points, a, b)
+        up += u; down += d
+    return up, down
+
+def compute_report(db: Session) -> pd.DataFrame:
+    now = get_now_from_data(db)
+    one_hour = now - timedelta(hours=1)
+    one_day = now - timedelta(days=1)
+    one_week = now - timedelta(days=7)
+
+    # all store_ids
+    store_ids = set([r[0] for r in db.execute(select(StoreStatus.store_id)).all()])
+    # also include stores that only appear in BH or TZ files
+    store_ids.update([r[0] for r in db.execute(select(BusinessHours.store_id)).all()])
+    store_ids.update([r[0] for r in db.execute(select(StoreTimezone.store_id)).all()])
+
+    rows = []
+    for sid in sorted(store_ids):
+        up_h, down_h = compute_for_window(db, sid, one_hour, now)
+        up_d, down_d = compute_for_window(db, sid, one_day, now)
+        up_w, down_w = compute_for_window(db, sid, one_week, now)
+        rows.append({
+            "store_id": sid,
+            "uptime_last_hour(mins)": round(up_h/60.0, 2),
+            "uptime_last_day(hours)": round(up_d/3600.0, 2),
+            "uptime_last_week(hours)": round(up_w/3600.0, 2),
+            "downtime_last_hour(mins)": round(down_h/60.0, 2),
+            "downtime_last_day(hours)": round(down_d/3600.0, 2),
+            "downtime_last_week(hours)": round(down_w/3600.0, 2),
+        })
+    return pd.DataFrame(rows)
+"""
+open(os.path.join(project_root, "app/services/compute.py"), "w").write(services_compute_py.strip()+"\n")
+
+# 8) CRUD to load CSVs into DB
+services_ingest_py = """
+import pandas as pd
+from sqlalchemy.orm import Session
+from sqlalchemy import delete
+from datetime import datetime
+from app.models.models import StoreStatus, BusinessHours, StoreTimezone, PollStatus
+
+def ingest_status_csv(db: Session, path: str):
+    df = pd.read_csv(path)
+    # Normalize column names
+    df.columns = [c.strip() for c in df.columns]
+    # Clear and reload for idempotent demo
+    db.execute(delete(StoreStatus))
+    for _, row in df.iterrows():
+        status = str(row['status']).strip().lower()
+        if status not in ('active','inactive'):
+            continue
+        db.add(StoreStatus(
+            store_id=str(row['store_id']),
+            timestamp_utc=pd.to_datetime(row['timestamp_utc'], utc=True).to_pydatetime(),
+            status=PollStatus(status)
+        ))
+    db.commit()
+
+def ingest_bh_csv(db: Session, path: str):
+    df = pd.read_csv(path)
+    df.columns = [c.strip() for c in df.columns]
+    db.execute(delete(BusinessHours))
+    for _, row in df.iterrows():
+        db.add(BusinessHours(
+            store_id=str(row['store_id']),
+            day_of_week=int(row['dayOfWeek']),
+            start_time_local=str(row['start_time_local']).strip(),
+            end_time_local=str(row['end_time_local']).strip(),
+        ))
+    db.commit()
+
+def ingest_tz_csv(db: Session, path: str):
+    df = pd.read_csv(path)
+    df.columns = [c.strip() for c in df.columns]
+    db.execute
